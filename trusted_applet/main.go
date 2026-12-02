@@ -328,7 +328,10 @@ func runWithNetworking(ctx context.Context) error {
 		srvMux.Handle("/crashlog", &logHandler{RPC: "RPC.CrashLog"})
 		srvMux.Handle("/consolelog", &logHandler{RPC: "RPC.ConsoleLog"})
 		srvMux.HandleFunc("/updatecheck", func(w http.ResponseWriter, _ *http.Request) {
-			triggerUpdate <- struct{}{}
+			select {
+			case triggerUpdate <- struct{}{}:
+			default:
+			}
 			w.Header().Add("Content-Type", "text/plain")
 			w.Write([]byte("ok, check /consolelog!"))
 		})
@@ -406,41 +409,30 @@ func updateChecker(ctx context.Context, i time.Duration) chan<- struct{} {
 		for {
 			select {
 			case <-t.C:
-				trigger <- struct{}{}
+			case <-trigger:
 			case <-ctx.Done():
-				close(trigger)
 				return
 			}
-		}
-	}(ctx)
-
-	go func(ctx context.Context) {
-		for {
-			select {
-			case _, ok := <-trigger:
-				if !ok {
-					return
-				}
-				if updateFetcher == nil || updateClient == nil {
-					updateFetcher, updateClient, err = updater(ctx)
-					if err != nil {
-						klog.Errorf("Failed to create updater: %v", err)
-						continue
-					}
-				}
-				counterFirmwareUpdateAttempt.Inc()
-				klog.V(1).Info("Scanning for available updates")
-				if err := updateFetcher.Scan(ctx); err != nil {
-					klog.Errorf("UpdateFetcher.Scan: %v", err)
+			if ctx.Err() != nil {
+				return
+			}
+			if updateFetcher == nil || updateClient == nil {
+				updateFetcher, updateClient, err = updater(ctx)
+				if err != nil {
+					klog.Errorf("Failed to create updater: %v", err)
 					continue
 				}
-				if err := updateClient.Update(ctx); err != nil {
-					klog.Errorf("Update: %v", err)
-				}
-				counterFirmwareUpdateSuccess.Inc()
-			case <-ctx.Done():
-				return
 			}
+			counterFirmwareUpdateAttempt.Inc()
+			klog.V(1).Info("Scanning for available updates")
+			if err := updateFetcher.Scan(ctx); err != nil {
+				klog.Errorf("UpdateFetcher.Scan: %v", err)
+				continue
+			}
+			if err := updateClient.Update(ctx); err != nil {
+				klog.Errorf("Update: %v", err)
+			}
+			counterFirmwareUpdateSuccess.Inc()
 		}
 	}(ctx)
 
